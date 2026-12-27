@@ -5,6 +5,5 @@
 [![Annict Watching Button](https://annict.penguincabinet.com/?user_id=mokuichi147&type=watching_count)](https://annict.com/@mokuichi147/watching)
 [![Annict Watched Button](https://annict.penguincabinet.com/?user_id=mokuichi147&type=watched_count)](https://annict.com/@mokuichi147/watched)
 
-<img align="left" src="https://github-readme-stats.mokuichi147.vercel.app/api/?username=Mokuichi147&count_private=true&show_icons=true&hide_border=true&cache=0" />
-
-<img align="left" src="https://github-readme-stats.mokuichi147.vercel.app/api/top-langs/?username=Mokuichi147&layout=compact&hide_border=true&cache=0" />
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/activity-dark.svg"><img src="assets/activity-light.svg" alt="Public activity in the last 12 months"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/languages-dark.svg"><img src="assets/languages-light.svg" alt="Public repositories by language"></picture>

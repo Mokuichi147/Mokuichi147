@@ -1,0 +1,31 @@
+name: カードを更新
+
+on:
+  schedule:
+    - cron: "17 21 * * 0" # 毎週月曜 6:17（日本時間）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-cards
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: 公開されている活動からカードを作り直す
+        run: python3 scripts/update_cards.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: 変わったときだけコミットする
+        run: |
+          git add assets
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "カードを自動更新"
+          git push
