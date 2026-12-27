@@ -6,6 +6,8 @@
 
 import json
 import subprocess
+import time
+import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -17,6 +19,8 @@ STAR_DATES = ASSETS / "stars.json"
 JST = timezone(timedelta(hours=9))
 
 PERIODS = 12  # 直近1年を何等分して波形にするか
+DOWNLOAD_DAYS, DOWNLOAD_PERIODS = 90, 10  # crates.io で日別に取得できるのは直近90日まで
+PYPI_PACKAGES = ["nuizu", "user-permission"]  # PyPI は持ち主から一覧を取得できないので、公開したらここに足す
 MAX_YEARS = 8
 MAX_LANGUAGES = 4
 
@@ -30,7 +34,10 @@ query($login: String!, $cursor: String) {
       ownerAffiliations: OWNER, orderBy: {field: CREATED_AT, direction: ASC}
     ) {
       pageInfo { hasNextPage endCursor }
-      nodes { name nameWithOwner createdAt stargazerCount primaryLanguage { name color } }
+      nodes {
+        name createdAt stargazerCount primaryLanguage { name color }
+        releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { publishedAt isDraft } }
+      }
     }
   }
 }
@@ -72,6 +79,47 @@ def fetch_repositories():
         cursor = page["pageInfo"]["endCursor"]
 
 
+def split_days(today, days, count):
+    """昨日までの days 日間を count 等分した [(開始, 終了)] を返す。"""
+    edges = [today - timedelta(days=round(days * (count - i) / count)) for i in range(count + 1)]
+    return [(start, end - timedelta(seconds=1)) for start, end in zip(edges, edges[1:])]
+
+
+def fetch_json(url, attempts=3):
+    request = urllib.request.Request(url, headers={"User-Agent": "profile-cards"})
+    for attempt in range(1, attempts + 1):
+        time.sleep(1)  # crates.io は1秒に1回まで
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except OSError:
+            if attempt == attempts:
+                raise
+            time.sleep(15 * attempt)
+
+
+def fetch_downloads(today):
+    """crates.io と PyPI の直近のダウンロード数を、期間ごとに合計して返す。
+
+    naui-core のような部品のクレートは、本体と一緒に取得されて二重に数えてしまうので除く。
+    """
+    user = fetch_json(f"https://crates.io/api/v1/users/{LOGIN}")["user"]["id"]
+    crates = [crate["id"] for crate in fetch_json(f"https://crates.io/api/v1/crates?user_id={user}&per_page=100")["crates"]]
+    daily = Counter()
+    for crate in crates:
+        if not any(crate.startswith(f"{other}-") for other in crates):
+            data = fetch_json(f"https://crates.io/api/v1/crates/{crate}/downloads")
+            for row in data["version_downloads"] + data["meta"]["extra_downloads"]:
+                daily[row["date"]] += row["downloads"]
+    for package in PYPI_PACKAGES:
+        for row in fetch_json(f"https://pypistats.org/api/packages/{package}/overall?mirrors=false")["data"]:
+            daily[row["date"]] += row["downloads"]
+    return [
+        sum(count for date, count in daily.items() if str(start.date()) <= date <= str(end.date()))
+        for start, end in split_days(today, DOWNLOAD_DAYS, DOWNLOAD_PERIODS)
+    ]
+
+
 def update_star_dates(repositories, today):
     """スターが付いた日の記録を今の件数に合わせて更新し、日付の一覧を返す。
 
@@ -86,12 +134,11 @@ def update_star_dates(repositories, today):
 
 
 def fetch_activity(repositories, today):
-    """{項目名: [期間ごとの件数]} を返す。期間は今日までの1年を PERIODS 等分したもの。
+    """[(項目名, 期間の表示, [期間ごとの件数])] を返す。Downloads 以外は直近1年を PERIODS 等分したもの。
 
     公開リポジトリの分だけを数えるので、手元で実行しても Actions でも同じ結果になる。
     """
-    edges = [today - timedelta(days=round(365 * (PERIODS - i) / PERIODS)) for i in range(PERIODS + 1)]
-    periods = [(start, end - timedelta(seconds=1)) for start, end in zip(edges, edges[1:])]
+    periods = split_days(today, 365, PERIODS)
 
     collections, searches = [], []
     for i, (start, end) in enumerate(periods):
@@ -100,26 +147,33 @@ def fetch_activity(repositories, today):
             " commitContributionsByRepository(maxRepositories: 100) {"
             " repository { isPrivate } contributions { totalCount } } }"
         )
-        for kind in ("pr", "issue"):
-            condition = f"author:{LOGIN} is:public type:{kind} created:{start.isoformat()}..{end.isoformat()}"
-            searches.append(f'{kind}{i}: search(type: ISSUE, query: "{condition}") {{ issueCount }}')
+        condition = f"author:{LOGIN} is:public type:pr created:{start.isoformat()}..{end.isoformat()}"
+        searches.append(f'pr{i}: search(type: ISSUE, query: "{condition}") {{ issueCount }}')
     data = graphql(f'{{ user(login: "{LOGIN}") {{ {" ".join(collections)} }} {" ".join(searches)} }}')
 
+    commits = [
+        sum(
+            item["contributions"]["totalCount"]
+            for item in data["user"][f"c{i}"]["commitContributionsByRepository"]
+            if not item["repository"]["isPrivate"]
+        )
+        for i in range(PERIODS)
+    ]
+    pull_requests = [data[f"pr{i}"]["issueCount"] for i in range(PERIODS)]
+    breakdown = f"{sum(commits):,} commits + {sum(pull_requests):,} PRs"
     starred = update_star_dates(repositories, today)
-
-    return {
-        "Commits": [
-            sum(
-                item["contributions"]["totalCount"]
-                for item in data["user"][f"c{i}"]["commitContributionsByRepository"]
-                if not item["repository"]["isPrivate"]
-            )
-            for i in range(PERIODS)
-        ],
-        "Pull requests": [data[f"pr{i}"]["issueCount"] for i in range(PERIODS)],
-        "Issues": [data[f"issue{i}"]["issueCount"] for i in range(PERIODS)],
-        "Stars": [sum(str(start.date()) <= date <= str(end.date()) for date in starred) for start, end in periods],
-    }
+    released = [
+        parse_time(release["publishedAt"])
+        for repository in repositories
+        for release in repository["releases"]["nodes"]
+        if not release["isDraft"]
+    ]
+    return [
+        ("Activity", f"Last 12 months\n{breakdown}", [sum(pair) for pair in zip(commits, pull_requests)]),
+        ("Releases", "", [sum(start <= moment <= end for moment in released) for start, end in periods]),
+        ("Downloads", f"{DOWNLOAD_DAYS}d", fetch_downloads(today)),
+        ("Stars", "", [sum(str(start.date()) <= date <= str(end.date()) for date in starred) for start, end in periods]),
+    ]
 
 
 def count_languages(repositories, today):
@@ -200,7 +254,7 @@ text{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvet
 
 
 def render_activity(activity, theme):
-    (hero_name, hero_values), *others = activity.items()
+    (hero_name, hero_note, hero_values), *others = activity
     total_width = WIDTH - 2  # 右隣の画像との間は、行内の空白（約4px）と合わせて GAP になる
     hero_height = 150
     small_y, small_height = hero_height + GAP, HEIGHT - hero_height - GAP
@@ -215,20 +269,21 @@ def render_activity(activity, theme):
         tile(0, 0, total_width, hero_height, theme),
         wave("t0", hero_values, 0, 84, total_width, hero_height - 84, theme),
         text(18, 29, hero_name, "label"),
-        text(total_width - 18, 29, "Last 12 months", "small", "end"),
+        *(text(total_width - 18, 29 + 17 * i, line, "small", "end") for i, line in enumerate(hero_note.split("\n"))),
         text(17, 74, f"{sum(hero_values):,}", "hero"),
     ]
-    for i, (name, values) in enumerate(others):
+    for i, (name, note, values) in enumerate(others):
         x = (small_width + GAP) * i
         definitions += clip(f"t{i + 1}", x, small_y, small_width, small_height)
         body += [
             tile(x, small_y, small_width, small_height, theme),
             wave(f"t{i + 1}", values, x, small_y + 60, small_width, small_height - 60, theme),
             text(x + 14, small_y + 24, name, "label"),
+            text(x + small_width - 12, small_y + 24, note, "small", "end"),
             text(x + 14, small_y + 51, f"{sum(values):,}", "number"),
         ]
-    summary = ", ".join(f"{name} {sum(values):,}" for name, values in activity.items())
-    return svg(f"Public activity in the last 12 months: {summary}", definitions, body, theme)
+    summary = ", ".join(f"{name} {sum(values):,}" + (f" ({note.replace(chr(10), ', ')})" if note else "") for name, note, values in activity)
+    return svg(f"Public activity: {summary}", definitions, body, theme)
 
 
 def render_languages(years, languages, theme):
