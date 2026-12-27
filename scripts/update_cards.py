@@ -13,6 +13,7 @@ from pathlib import Path
 
 LOGIN = "mokuichi147"
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
+STAR_DATES = ASSETS / "stars.json"
 JST = timezone(timedelta(hours=9))
 
 PERIODS = 12  # 直近1年を何等分して波形にするか
@@ -49,7 +50,7 @@ LANGUAGE_COLORS = {"Rust": "#e8613a", "Python": "#e0a31a", "TypeScript": "#3a9ad
 
 
 def gh(*arguments):
-    return subprocess.run(["gh", "api", *arguments], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["gh", "api", *arguments], check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
 def graphql(query, **variables):
@@ -69,6 +70,19 @@ def fetch_repositories():
         if not page["pageInfo"]["hasNextPage"]:
             return repositories
         cursor = page["pageInfo"]["endCursor"]
+
+
+def update_star_dates(repositories, today):
+    """スターが付いた日の記録を今の件数に合わせて更新し、日付の一覧を返す。
+
+    Actions の権限では件数しか取得できない（日時は 403 になる）ので、
+    前回から増えた分を昨日の日付で書き足し、減った分は新しい方から消す。
+    """
+    total = sum(repository["stargazerCount"] for repository in repositories)
+    dates = json.loads(STAR_DATES.read_text())[:total]
+    dates += [(today - timedelta(days=1)).date().isoformat()] * (total - len(dates))
+    STAR_DATES.write_text(json.dumps(dates, indent=2) + "\n")
+    return dates
 
 
 def fetch_activity(repositories, today):
@@ -91,12 +105,7 @@ def fetch_activity(repositories, today):
             searches.append(f'{kind}{i}: search(type: ISSUE, query: "{condition}") {{ issueCount }}')
     data = graphql(f'{{ user(login: "{LOGIN}") {{ {" ".join(collections)} }} {" ".join(searches)} }}')
 
-    starred = []
-    for repository in repositories:
-        if repository["stargazerCount"]:
-            path = f"repos/{repository['nameWithOwner']}/stargazers"
-            accept = "Accept: application/vnd.github.star+json"
-            starred += map(parse_time, gh("--paginate", path, "-H", accept, "--jq", ".[].starred_at").split())
+    starred = update_star_dates(repositories, today)
 
     return {
         "Commits": [
@@ -109,7 +118,7 @@ def fetch_activity(repositories, today):
         ],
         "Pull requests": [data[f"pr{i}"]["issueCount"] for i in range(PERIODS)],
         "Issues": [data[f"issue{i}"]["issueCount"] for i in range(PERIODS)],
-        "Stars": [sum(start <= time <= end for time in starred) for start, end in periods],
+        "Stars": [sum(str(start.date()) <= date <= str(end.date()) for date in starred) for start, end in periods],
     }
 
 
